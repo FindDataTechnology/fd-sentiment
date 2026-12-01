@@ -15,20 +15,22 @@ WELL_KNOWN_PATH = _shared.WELL_KNOWN_PATH
 ENV_MANIFEST_PATH = _shared.LINE_MANIFEST_ENV
 CACHE_CONTROL = _shared.MANIFEST_CACHE_CONTROL
 
-_ANCHOR = Path(__file__).resolve()
+def _anchor() -> Path:
+    # 运行期读模块的 __file__（测试会 monkeypatch 它来模拟 site-packages 布局）
+    return Path(__file__).resolve()
 
 
 def manifest_candidates() -> list[Path]:
-    return _shared.manifest_candidates(_ANCHOR)
+    return _shared.manifest_candidates(_anchor())
 
 
 def manifest_path() -> Path:
-    return _shared.manifest_path(_ANCHOR)
+    return _shared.manifest_path(_anchor())
 
 
 def manifest_response() -> tuple[int, bytes, dict[str, str]]:
     """(status, body, headers)。headers 保持本地契约：不重复 content-type（由 Response 的 media_type 给）。"""
-    status, body, extra = _shared.manifest_response(_ANCHOR)
+    status, body, extra = _shared.manifest_response(_anchor())
     headers = {
         key.decode(): value.decode()
         for key, value in extra
@@ -38,4 +40,4 @@ def manifest_response() -> tuple[int, bytes, dict[str, str]]:
 
 
 def register(mcp) -> None:
-    _shared.register(mcp, anchor=_ANCHOR)
+    _shared.register(mcp, anchor=_anchor())
