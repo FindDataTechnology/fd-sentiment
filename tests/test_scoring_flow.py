@@ -300,6 +300,81 @@ def test_calipers_empty_is_safe():
     assert got["exact"] == 0.0 and got["direction"] == 0.0 and got["adjacent"] == 0.0
 
 
+def test_legacy_eval_runs_migrates_hit_rate_nullable(tmp_path):
+    """老库的 eval_runs.hit_rate 是 NOT NULL，Store 初始化要重建表放开 NULL。"""
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    c = sqlite3.connect(db)
+    c.execute(
+        """CREATE TABLE eval_runs (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL UNIQUE,
+               prompt_version TEXT NOT NULL, model TEXT NOT NULL, set_version TEXT NOT NULL,
+               samples INTEGER NOT NULL, hits INTEGER NOT NULL, hit_rate REAL NOT NULL,
+               calibration_ok INTEGER NOT NULL, report_json TEXT NOT NULL, created_at TEXT NOT NULL)"""
+    )
+    c.execute(
+        "INSERT INTO eval_runs (run_id, prompt_version, model, set_version, samples, hits,"
+        " hit_rate, calibration_ok, report_json, created_at)"
+        " VALUES ('eval-old','v1','m','g',0,0,0.0,1,'{}','2026-12-04T00:00:00Z')"
+    )
+    c.commit()
+    c.close()
+
+    s = Store(db)
+    assert s.get_eval_run("eval-old")["hit_rate"] == 0.0  # 数据原样搬过来
+    s.insert_eval_run({
+        "run_id": "eval-new", "prompt_version": "v1", "model": "m", "set_version": "g",
+        "samples": 0, "hits": 0, "hit_rate": None, "calibration_ok": False,
+        "report": {}, "created_at": "2026-12-04T00:00:00Z",
+    })
+    assert s.get_eval_run("eval-new")["hit_rate"] is None
+
+
+def test_eval_all_failed_is_not_calibration_ok(store):
+    """全部样本失败（网关 503/超时）不得落成一次「校准通过、命中率 0%」的正常评测。
+
+    旧实现会给出 samples=0 / hit_rate=0.0 / calibration_ok=True，与「真评了但 0%」
+    无法区分；本测试在旧实现上必红。
+    """
+    for i in range(3):
+        store.upsert_gold(set_version="gf", doc_id=f"f{i}", as_of="2026-10-17",
+                          expected_band="strong_bullish", text=TEXT)
+    llm = FakeLLM([RuntimeError("503 Service Unavailable") for _ in range(3)])
+    rep = run_eval(llm, store, set_version="gf")
+    assert rep["samples_scored"] == 0
+    assert rep["hit_rate"] is None
+    assert rep["calibration"]["ok"] is not True
+    assert rep["status"] == "no_samples"
+    assert len(rep["failures"]) == 3
+
+    row = store.get_eval_run(rep["run_id"])
+    assert row["samples"] == 0
+    assert row["hit_rate"] is None
+    assert row["calibration_ok"] is False
+
+    cmp = compare_runs(store, [rep["run_id"]])
+    got = cmp["runs"][0]
+    assert got["status"] == "no_samples"
+    assert got["hit_rate"] is None
+    assert got["calibration_ok"] is False
+    assert "无有效样本" in got["note"]
+
+
+def test_eval_partial_failure_keeps_hit_rate(store):
+    """部分失败（samples>0）仍按已评样本算命中率，failures 计数保留。"""
+    for i in range(2):
+        store.upsert_gold(set_version="gp", doc_id=f"p{i}", as_of="2026-10-17",
+                          expected_band="strong_bullish", text=TEXT)
+    llm = FakeLLM([good_response(QUOTE, 0.7, "strong_bullish", 0.9),
+                   RuntimeError("503 Service Unavailable")])
+    rep = run_eval(llm, store, set_version="gp")
+    assert rep["samples_scored"] == 1
+    assert rep["failures"] and len(rep["failures"]) == 1
+    assert rep["hit_rate"] == 1.0
+    assert rep["status"] == "ok"
+
+
 def test_eval_concurrent_matches_serial_shape(store):
     """并发评测的结果形状、分母、逐项顺序都必须与串行一致。
 

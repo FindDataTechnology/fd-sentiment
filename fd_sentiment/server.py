@@ -247,7 +247,8 @@ model 下的分数**并存不覆盖**（幂等键含版本与模型，故换版�
         评测走同一条打分链路：evidence_spans 必填（quote 为原文逐字子串）、无原文
         证据的样本计入 failures 而非命中率分母；样本按 as_of（文档发布日期）组织，
         换 prompt 版本即换一把幂等键，故不同版本的评测结果互不覆盖、可直接对比。
-        样本不足时如实标注"不足以判定校准"，不伪造结论。
+        样本不足时如实标注"不足以判定校准"，不伪造结论。全部样本失败（网关不可用）
+        时 status="no_samples"、hit_rate=null、calibration_ok=false，不冒充一次 0% 命中。
         prompt_version 省略时用服务当前默认版本（与 score_document 同一把），
         避免"评的是 v1、跑的是 v3"这种版本错配。
 
@@ -270,7 +271,8 @@ model 下的分数**并存不覆盖**（幂等键含版本与模型，故换版�
 
         每个 run 带 prompt_version、model（与幂等键同一组维度，故换版对比才有意义）、
         set_version、samples、hit_rate 与 calibration_ok。samples 为 0 的 run 一并
-        列出（如实呈现，不隐藏失败轮次）；评测样本按 as_of（文档发布日期）组织。
+        列出（如实呈现，不隐藏失败轮次），并标注 status="no_samples" 与
+        "无有效样本"，不得当作校准通过的一次测量；评测样本按 as_of（文档发布日期）组织。
         本工具只读评测结果，不产出 evidence_spans——证据纪律由被对比的评测轮
         各自遵守（见 run_evaluation）。"""
         return _compare_runs(_store(), run_ids)
