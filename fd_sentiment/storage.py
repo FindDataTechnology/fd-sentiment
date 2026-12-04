@@ -16,6 +16,23 @@ from typing import Any
 
 from .models import BANDS as _ALL_BANDS
 
+EVAL_RUNS_DDL = """
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id          TEXT NOT NULL UNIQUE,
+    prompt_version  TEXT NOT NULL,
+    model           TEXT NOT NULL,
+    set_version     TEXT NOT NULL,
+    samples         INTEGER NOT NULL,
+    hits            INTEGER NOT NULL,
+    -- 零样本（全部样本失败）时命中率不可计算，故允许 NULL
+    hit_rate        REAL,
+    calibration_ok  INTEGER NOT NULL,
+    report_json     TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scores (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,20 +67,7 @@ CREATE TABLE IF NOT EXISTS gold_set (
     UNIQUE (set_version, doc_id)
 );
 
-CREATE TABLE IF NOT EXISTS eval_runs (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id          TEXT NOT NULL UNIQUE,
-    prompt_version  TEXT NOT NULL,
-    model           TEXT NOT NULL,
-    set_version     TEXT NOT NULL,
-    samples         INTEGER NOT NULL,
-    hits            INTEGER NOT NULL,
-    hit_rate        REAL NOT NULL,
-    calibration_ok  INTEGER NOT NULL,
-    report_json     TEXT NOT NULL,
-    created_at      TEXT NOT NULL
-);
-
+""" + EVAL_RUNS_DDL + """
 CREATE TABLE IF NOT EXISTS llm_calls (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     doc_id        TEXT,
@@ -91,6 +95,21 @@ class Store:
             cols = {r[1] for r in c.execute("PRAGMA table_info(scores)")}
             if "tier_check_json" not in cols:
                 c.execute("ALTER TABLE scores ADD COLUMN tier_check_json TEXT")
+            # 老库迁移：hit_rate 曾是 NOT NULL，零样本轮写不了 null。SQLite 不能
+            # 改列约束，只能重建表（数据原样搬）。
+            er_cols = {r[1]: r for r in c.execute("PRAGMA table_info(eval_runs)")}
+            if er_cols.get("hit_rate") and er_cols["hit_rate"][3]:
+                c.execute("ALTER TABLE eval_runs RENAME TO eval_runs_legacy")
+                c.execute(EVAL_RUNS_DDL)
+                c.execute(
+                    """INSERT INTO eval_runs
+                       (id, run_id, prompt_version, model, set_version, samples, hits,
+                        hit_rate, calibration_ok, report_json, created_at)
+                       SELECT id, run_id, prompt_version, model, set_version, samples, hits,
+                              hit_rate, calibration_ok, report_json, created_at
+                       FROM eval_runs_legacy"""
+                )
+                c.execute("DROP TABLE eval_runs_legacy")
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)

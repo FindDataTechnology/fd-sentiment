@@ -187,7 +187,7 @@ def run_eval(
     scored = len(per_item)
     hits = sum(1 for i in per_item if i["hit"])
 
-    hit_rate = round(hits / scored, 4) if scored else 0.0
+    hit_rate = round(hits / scored, 4) if scored else None
 
     # 分层表：按「金标期望档位」分组给准确率。
     # 金标按真实公告类型分布构建（不人为均衡），故某些档位样本天然稀少；
@@ -229,6 +229,10 @@ def run_eval(
         hit_rate_note += " 对外引用时须同时给出分档表，不得只引用总命中率。"
     else:
         hit_rate_note = ""
+
+    # 一条都没评出来（网关 503/超时）不是「命中率 0%」，也不构成校准通过。
+    # 用 status 区分失败轮，否则下游 compare_evaluations 会把失败轮当一次测量。
+    status = "no_samples" if scored == 0 else "ok"
 
     # 校准表：每个置信桶的样本数与准确率
     buckets: dict[str, dict[str, Any]] = {}
@@ -291,6 +295,11 @@ def run_eval(
                    if calibration_ok else "且端点比较亦为高置信不如低置信。")
             )
 
+    # 全部样本失败：不是「校准通过」，而是判不出（校准需 ≥2 个有效桶）。
+    if scored == 0:
+        calibration_ok = False
+        calibration_note = "无有效样本（全部样本失败），不能判定校准"
+
     # 成因分类：校准失败的高置信样本，究竟是"落在金标未覆盖档"（评测表缺档）
     # 还是"在两个都有覆盖的档之间判错"（模型标定失准）。两者处置完全不同：
     # 前者要补金标，后者才要改 prompt 的 confidence 语义。
@@ -331,6 +340,7 @@ def run_eval(
         "concurrency": concurrency,
         "samples_expected": len(gold),
         "samples_scored": scored,
+        "status": status,
         "hits": hits,
         "hit_rate": hit_rate,
         "hit_rate_note": hit_rate_note,
@@ -393,7 +403,7 @@ def compare_runs(store: Store, run_ids: list[str]) -> dict[str, Any]:
         if not r:
             rows.append({"run_id": rid, "error": "不存在"})
             continue
-        rows.append({
+        row = {
             "run_id": rid,
             "prompt_version": r["prompt_version"],
             "model": r["model"],
@@ -402,5 +412,13 @@ def compare_runs(store: Store, run_ids: list[str]) -> dict[str, Any]:
             "hit_rate": r["hit_rate"],
             "calibration_ok": r["calibration_ok"],
             "calibration_note": r["report"]["calibration"]["note"],
-        })
+            "status": r["report"].get("status", "ok" if r["samples"] else "no_samples"),
+        }
+        # 老库可能把全失败轮存成 0.0/True；按 samples==0 重新判，绝不呈现为校准通过。
+        if r["samples"] == 0:
+            row["hit_rate"] = None
+            row["calibration_ok"] = False
+            row["status"] = "no_samples"
+            row["note"] = "无有效样本（全部样本失败），不得作为校准通过"
+        rows.append(row)
     return {"runs": rows}
