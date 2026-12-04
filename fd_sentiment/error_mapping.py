@@ -27,6 +27,11 @@ import sqlite3
 from typing import Any, Callable
 
 from .errors import INVALID_INPUT, NOT_FOUND, UPSTREAM_UNAVAILABLE, error_result
+from .surface import TOOLS
+
+#: 工具名 → 行为属性。surface 是唯一真值；非工具函数（测试助手等）不在表内，
+#: 视为只读、不设写闸。
+_SPECS = {t.name: t for t in TOOLS}
 
 
 def _classify(exc: BaseException) -> tuple[str, str, dict[str, Any]] | None:
@@ -49,10 +54,26 @@ def _classify(exc: BaseException) -> tuple[str, str, dict[str, Any]] | None:
 
 
 def map_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """包一层：已知领域异常 → 结构化错误码；未知异常照常抛。"""
+    """包一层：写工具先过门 K 写闸，已知领域异常 → 结构化错误码；未知异常照常抛。
+
+    写闸按 `surface.TOOLS` 的 `readOnlyHint` 判定（唯一真值）：line:read 票调
+    readOnlyHint=False 的工具直接拒绝，函数体不执行——不写库、不调 LLM。
+    """
+    spec = _SPECS.get(fn.__name__)
+    read_only = True if spec is None else bool(spec.annotations.get("readOnlyHint", True))
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any):
+        if not read_only:
+            from .auth import current_identity
+
+            ident = current_identity()
+            if ident is not None and not ident.can_write:
+                return error_result(
+                    INVALID_INPUT,
+                    "line:read 票不能调用写工具；写需要 line:write",
+                    reason="write_scope_required",
+                )
         try:
             return fn(*args, **kwargs)
         except BaseException as exc:  # noqa: BLE001 — 分类后未知异常会重新抛出

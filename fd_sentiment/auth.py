@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hmac
 import os
+from contextvars import ContextVar
 
 from . import line_token
 
@@ -24,6 +25,17 @@ ENV_TOKEN = "MCP_BEARER_TOKEN"
 #: 两条线的身份串味。**本仓不解析客户身份**，`sub` 只原样交出去供归因，
 #: 绝不据此建档（身份永不自动创建）。
 SCOPE_IDENTITY = "sentiment.line_identity"
+
+#: 同一身份上抬到工具边界可读：工具函数看不到 ASGI scope。共享钥匙/无门/
+#: stdio 路径恒为 None，行为不变。
+_IDENTITY: ContextVar["line_token.LineTokenIdentity | None"] = ContextVar(
+    "sentiment_line_identity", default=None
+)
+
+
+def current_identity() -> "line_token.LineTokenIdentity | None":
+    """当前请求的门 K 身份（仅词元轨有值）。"""
+    return _IDENTITY.get()
 
 # 健康面豁免：探针永远不带钥匙，且只回状态，不是数据面。本线今天把 /health
 # 挂在另一个监听上，所以这条豁免在这里不改行为；写进来是为了**同族中立**——
@@ -72,6 +84,8 @@ class BearerAuthMiddleware:
     def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return self.asgi_app(scope, receive, send)
+        # 每请求重置：同一 task 可能服务下一个请求，写身份不得泄漏。
+        _IDENTITY.set(None)
         shared = configured_token()
         line_settings = line_token.settings_from_env()
         if not shared and not line_settings.configured:
@@ -100,6 +114,7 @@ class BearerAuthMiddleware:
                     ident = None
                 if ident is not None:
                     scope[SCOPE_IDENTITY] = ident
+                    _IDENTITY.set(ident)
                     return self.asgi_app(scope, receive, send)
 
         async def _reject(receive, send):
