@@ -252,3 +252,148 @@ def test_retry_via_batch_uses_the_same_task_id(monkeypatch, tmp_path):
     items = {i["item_key"]: i["status"] for i in tstore.items(tid)}
     assert items == {"a": "ok", "b": "ok"}
     assert tstore.status(tid)["status"] == T.COMPLETED
+
+
+# ── retry_failed：缺项点名 + 任务全集判定 + 记录版本 ────────────
+
+def _retry_server(tmp_path, monkeypatch, inserted):
+    """起一个 server，把 LLM/分数库换成假实现，任务库落 tmp。"""
+    import importlib
+
+    from fd_sentiment.llm import LLMConfig
+
+    monkeypatch.setenv("FD_SENTIMENT_DB", str(tmp_path / "s.db"))
+    import fd_sentiment.server as srv
+
+    importlib.reload(srv)
+
+    class FakeClient:
+        cfg = LLMConfig(base_url="http://f", api_key="k", model="env-model")
+
+        def chat(self, messages, *, max_tokens=None, doc_id=None):
+            return ('{"score":0.5,"band":"bullish","confidence":0.8,'
+                    '"evidence_spans":[{"quote":"业绩预增","char_start":0,"char_end":4}]}')
+
+    class FakeStore:
+        def get_score(self, *a, **k):
+            return None
+
+        def insert_score(self, rec):
+            inserted.append(dict(rec))
+            return dict(rec), True
+
+    monkeypatch.setattr(srv, "_client", lambda store=None: FakeClient())
+    monkeypatch.setattr(srv, "_store", lambda: FakeStore())
+    return srv
+
+
+def _call_retry(srv, task_id, docs):
+    import asyncio
+
+    from fastmcp import Client
+
+    async def go():
+        async with Client(srv.build_server()) as c:
+            return await c.call_tool("retry_failed",
+                                     {"task_id": task_id, "docs": docs},
+                                     raise_on_error=False)
+
+    r = asyncio.run(go())
+    return r
+
+
+def test_partial_retry_does_not_complete_and_names_missing_items(tmp_path, monkeypatch):
+    """total=3 的 b/c 失败、只重试 b：不得 completed，必须点名 c。
+
+    旧实现本轮 failed==0 ⇒ completed、响应不点 c ⇒ 本用例红。
+    """
+    inserted = []
+    srv = _retry_server(tmp_path, monkeypatch, inserted)
+    tstore = srv._task_store()
+    tid = tstore.create("score_batch", ["a", "b", "c"],
+                        meta={"prompt_version": "v2", "model": "task-model"})
+    tstore.mark_running(tid)
+    tstore.record_item(tid, "a", "ok")
+    tstore.record_item(tid, "b", "failed", error="503")
+    tstore.record_item(tid, "c", "failed", error="503")
+
+    docs = [
+        {"doc_id": "a", "text": "公司业绩预增，净利润同比增长 50%。", "as_of": "2026-12-04"},
+        {"doc_id": "b", "text": "公司业绩预增，净利润同比增长 20%。", "as_of": "2026-12-04"},
+    ]
+    r = _call_retry(srv, tid, docs)
+    assert r.is_error is False, r
+    out = r.structured_content or r.data
+
+    assert out["status"] == "failed", "还有失败项时不得标 completed"
+    assert out["remaining"] == ["c"], "未传入的失败项必须被点名，不得静默丢弃"
+    assert out["remaining_counts"] == {"failed": 1, "pending": 0}
+    assert tstore.status(tid)["status"] == T.FAILED
+    # 重试用任务记录的版本/模型，而不是当前 DEFAULT_PROMPT/env 模型
+    assert inserted and all(r["prompt_version"] == "v2" for r in inserted)
+    assert all(r["model"] == "task-model" for r in inserted)
+
+
+def test_retry_without_any_wanted_doc_names_all_remaining(tmp_path, monkeypatch):
+    """docs 不含任何待重试项 ⇒ 不调模型、保持 failed、点名全部剩余。"""
+    inserted = []
+    srv = _retry_server(tmp_path, monkeypatch, inserted)
+    tstore = srv._task_store()
+    tid = tstore.create("score_batch", ["a", "b", "c"],
+                        meta={"prompt_version": "v2", "model": "task-model"})
+    tstore.mark_running(tid)
+    tstore.record_item(tid, "a", "ok")
+    tstore.record_item(tid, "b", "failed", error="503")
+    tstore.record_item(tid, "c", "failed", error="503")
+    tstore.finish(tid, T.FAILED, error="2 条失败")
+
+    r = _call_retry(srv, tid, [
+        {"doc_id": "a", "text": "公司业绩预增，净利润同比增长 50%。", "as_of": "2026-12-04"},
+    ])
+    assert r.is_error is False, r
+    out = r.structured_content or r.data
+
+    assert out["retried"] == 0 and out["results"] == []
+    assert out["status"] == "failed"
+    assert out["remaining"] == ["b", "c"]
+    assert inserted == [], "没有待重试原文时不应发出任何模型调用"
+
+
+def test_full_retry_reaches_completed(tmp_path, monkeypatch):
+    """正例：补上全部失败项后任务才 completed。"""
+    inserted = []
+    srv = _retry_server(tmp_path, monkeypatch, inserted)
+    tstore = srv._task_store()
+    tid = tstore.create("score_batch", ["a", "b"],
+                        meta={"prompt_version": "v2", "model": "task-model"})
+    tstore.record_item(tid, "a", "ok")
+    tstore.record_item(tid, "b", "failed", error="503")
+
+    r = _call_retry(srv, tid, [
+        {"doc_id": "b", "text": "公司业绩预增，净利润同比增长 20%。", "as_of": "2026-12-04"},
+    ])
+    assert r.is_error is False, r
+    out = r.structured_content or r.data
+
+    assert out["status"] == "completed"
+    assert out["remaining"] == []
+    assert tstore.status(tid)["status"] == T.COMPLETED
+
+
+def test_retry_without_recorded_version_fails_closed(tmp_path, monkeypatch):
+    """meta 缺 prompt_version ⇒ 报错，不擅自用当前版本。"""
+    inserted = []
+    srv = _retry_server(tmp_path, monkeypatch, inserted)
+    tstore = srv._task_store()
+    tid = tstore.create("score_batch", ["a"])
+    tstore.record_item(tid, "a", "failed", error="503")
+
+    r = _call_retry(srv, tid, [
+        {"doc_id": "a", "text": "公司业绩预增，净利润同比增长 20%。", "as_of": "2026-12-04"},
+    ])
+    assert r.is_error is True
+    out = r.structured_content
+
+    assert out["error"]["code"] == "invalid_input"
+    assert "prompt_version" in out["error"]["message"]
+    assert inserted == []

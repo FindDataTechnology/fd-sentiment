@@ -100,8 +100,14 @@ def score_batch(
         "model": client.cfg.model,
     }
     if task_store is not None and task_id is not None:
-        task_store.finish(task_id, "failed" if failed else "completed",
-                          error=f"{failed} 条失败" if failed else None)
+        # 完成判定看任务全集：重试只传子集时，本轮 failed=0 不代表任务做完。
+        remaining = task_store.failed_keys(task_id)
+        if remaining:
+            task_store.finish(task_id, "failed",
+                              error=f"{len(remaining)} 条仍未完成：{', '.join(remaining)}")
+        else:
+            task_store.finish(task_id, "completed")
+        out["remaining"] = remaining
         out["task_id"] = task_id
     return out
 

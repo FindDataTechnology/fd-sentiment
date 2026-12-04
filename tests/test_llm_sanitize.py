@@ -1,5 +1,6 @@
 """LLM 客户端与内容安全的离线测试（httpx mock）。"""
 import json
+import sqlite3
 
 import httpx
 import pytest
@@ -135,3 +136,78 @@ def test_extract_json_prefers_score_shape():
 def test_extract_json_refuse_shape():
     obj = extract_json_block('分析后结论 {"refuse": true, "reason": "无情绪语句"}')
     assert obj["refuse"] is True
+
+
+# ── llm_calls.doc_id 归因 ─────────────────────────────────────
+
+def _logged_doc_ids(db_path):
+    conn = sqlite3.connect(db_path)
+    try:
+        return [r[0] for r in conn.execute("SELECT doc_id FROM llm_calls ORDER BY id")]
+    finally:
+        conn.close()
+
+
+def test_chat_passes_doc_id_to_call_ledger(monkeypatch, tmp_path):
+    """chat(doc_id=...) 必须写到 llm_calls.doc_id；旧实现永远 NULL。"""
+    from fd_sentiment.storage import Store
+
+    store = Store(tmp_path / "t.db")
+    _patch_httpx(monkeypatch, lambda url, json, headers: _FakeResp(200, {
+        "choices": [{"message": {"content": "{\"score\":0.1}"}}]
+    }))
+    client = LLMClient(LLMConfig(base_url="http://gw", api_key="k", model="m"), store=store)
+    client.chat([{"role": "user", "content": "x"}], doc_id="doc-A")
+    assert _logged_doc_ids(store.db_path) == ["doc-A"]
+
+
+def test_failed_call_still_carries_doc_id(monkeypatch, tmp_path):
+    from fd_sentiment.storage import Store
+
+    store = Store(tmp_path / "t.db")
+
+    def handler(url, json, headers):
+        raise httpx.ConnectError("network down")
+
+    _patch_httpx(monkeypatch, handler)
+    client = LLMClient(LLMConfig(base_url="http://gw", api_key="k", model="m", max_retries=0),
+                       store=store)
+    with pytest.raises(LLMError):
+        client.chat([{"role": "user", "content": "x"}], doc_id="doc-fail")
+    assert _logged_doc_ids(store.db_path) == ["doc-fail"]
+
+
+def test_unattributable_call_logs_unknown_not_null(monkeypatch, tmp_path):
+    from fd_sentiment.storage import Store
+
+    store = Store(tmp_path / "t.db")
+    _patch_httpx(monkeypatch, lambda url, json, headers: _FakeResp(200, {
+        "choices": [{"message": {"content": "{\"score\":0.1}"}}]
+    }))
+    client = LLMClient(LLMConfig(base_url="http://gw", api_key="k", model="m"), store=store)
+    client.chat([{"role": "user", "content": "x"}])
+    rows = sqlite3.connect(store.db_path).execute(
+        "SELECT doc_id, error FROM llm_calls").fetchall()
+    assert rows == [("unknown", "doc_id 未提供")]
+
+
+def test_multi_chunk_scoring_attributes_every_call(monkeypatch, tmp_path):
+    """5 块文档的每次调用都带同一 doc_id，可按文档聚合。旧实现全 NULL。"""
+    from fd_sentiment.scoring import ScoreRequest, score_document
+    from fd_sentiment.storage import Store
+
+    store = Store(tmp_path / "t.db")
+    resp_body = {"choices": [{"message": {"content": json.dumps({
+        "score": 0.1, "band": "neutral", "confidence": 0.8,
+        "evidence_spans": [{"quote": "业绩预增", "char_start": 0, "char_end": 4}],
+    }, ensure_ascii=False)}}]}
+    _patch_httpx(monkeypatch, lambda url, payload, headers: _FakeResp(200, resp_body))
+    client = LLMClient(LLMConfig(base_url="http://gw", api_key="k", model="m"), store=store)
+    # 每段 4000 字符 > 8000/2，确保切成 5 块
+    para = ("公司业绩预增，净利润同比增长。" * 300)[:4000]
+    text = "\n\n".join([para] * 5)
+    score_document(client, ScoreRequest(doc_id="doc-multi", text=text, as_of="2026-12-04"),
+                   store=store)
+    ids = _logged_doc_ids(store.db_path)
+    assert len(ids) == 5, f"5 块应有 5 次调用，实际 {len(ids)}"
+    assert set(ids) == {"doc-multi"}

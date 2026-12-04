@@ -152,21 +152,46 @@ def build_server() -> FastMCP:
         info = tstore.status(task_id)
         if info is None:
             raise NotFoundError(f"task_id={task_id!r} 从未提交过")
+        # 用任务记录的 prompt/model，不用当前 DEFAULT_PROMPT：否则重试会换一把
+        # 幂等键（版本是键的一部分），任务 meta 与分数记录版本错位。
+        meta = info.get("meta") or {}
+        prompt_version = meta.get("prompt_version")
+        if not prompt_version:
+            raise ValueError(
+                f"任务 {task_id!r} 未记录 prompt_version，拒绝重试"
+                "（不擅自改用当前版本，否则换幂等键、分数不可比）")
+        prompt = load_prompt(prompt_version)
         wanted = set(tstore.failed_keys(task_id))
         reqs_all = requests_from_rows(docs)
         reqs = [r for r in reqs_all if r.doc_id in wanted]
         skipped = [r.doc_id for r in reqs_all if r.doc_id not in wanted]
         if not reqs:
+            remaining = tstore.failed_keys(task_id)
+            note = ("docs 未包含任何待重试条目，未发出调用。"
+                    if wanted else "该任务没有失败或未处理的条目，未发出任何调用。")
             return {"task_id": task_id, "retried": 0,
+                    "status": info["status"],
                     "skipped_already_ok": len(skipped), "results": [],
-                    "note": "该任务没有失败或未处理的条目，未发出任何调用。"}
+                    "remaining": remaining,
+                    "remaining_counts": {"failed": info["counts"]["failed"],
+                                         "pending": info["counts"]["pending"]},
+                    "note": note}
         store = _store()
-        out = _score_batch_impl(_client(store), reqs, store=store, prompt=DEFAULT_PROMPT,
+        client = _client(store)
+        if meta.get("model"):
+            client.cfg.model = meta["model"]
+        out = _score_batch_impl(client, reqs, store=store, prompt=prompt,
                                 max_concurrency=max_concurrency,
                                 per_doc_timeout_s=per_doc_timeout_s,
                                 skip_existing=True, task_store=tstore, task_id=task_id)
+        after = tstore.status(task_id)
         out["task_id"] = task_id
+        out["status"] = after["status"]
         out["skipped_already_ok"] = len(skipped)
+        # 本轮没传的 failed/pending 项不会被静默丢弃：点名剩余。
+        out["remaining"] = tstore.failed_keys(task_id)
+        out["remaining_counts"] = {"failed": after["counts"]["failed"],
+                                   "pending": after["counts"]["pending"]}
         return out
 
     @app.tool(annotations=annotations_for("get_score"))

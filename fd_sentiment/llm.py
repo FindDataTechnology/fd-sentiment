@@ -61,7 +61,8 @@ class LLMClient:
         self.cfg = cfg
         self.store = store
 
-    def _post(self, messages: list[dict[str, str]], *, max_tokens: int | None = None) -> dict[str, Any]:
+    def _post(self, messages: list[dict[str, str]], *, max_tokens: int | None = None,
+              doc_id: str | None = None) -> dict[str, Any]:
         self.cfg.require_ready()
         url = self.cfg.base_url.rstrip("/") + "/chat/completions"
         payload = {
@@ -81,12 +82,13 @@ class LLMClient:
                 if resp.status_code != 200:
                     raise LLMError(f"网关返回 {resp.status_code}：{resp.text[:300]}")
                 body = resp.json()
-                self._log(ok=True, latency_ms=latency)
+                self._log(ok=True, latency_ms=latency, doc_id=doc_id)
                 return body
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 latency = int((time.monotonic() - started) * 1000)
                 last_err = exc
-                self._log(ok=False, latency_ms=latency, error=f"{type(exc).__name__}: {exc}")
+                self._log(ok=False, latency_ms=latency, error=f"{type(exc).__name__}: {exc}",
+                          doc_id=doc_id)
                 if attempt < self.cfg.max_retries:
                     time.sleep(min(2 ** attempt, 8))
                     continue
@@ -94,7 +96,7 @@ class LLMClient:
             except LLMError as exc:
                 latency = int((time.monotonic() - started) * 1000)
                 last_err = exc
-                self._log(ok=False, latency_ms=latency, error=str(exc))
+                self._log(ok=False, latency_ms=latency, error=str(exc), doc_id=doc_id)
                 if attempt < self.cfg.max_retries:
                     time.sleep(min(2 ** attempt, 8))
                     continue
@@ -104,6 +106,11 @@ class LLMClient:
     def _log(self, *, ok: bool, latency_ms: int, error: str | None = None, doc_id: str | None = None, purpose: str = "score") -> None:
         if not self.store:
             return
+        if not doc_id:
+            # 不可归因也要可审计：显式记 unknown + 原因，不静默写 NULL。
+            doc_id = "unknown"
+            note = "doc_id 未提供"
+            error = f"{error}; {note}" if error else note
         try:
             self.store.log_llm_call(
                 doc_id=doc_id, model=self.cfg.model, purpose=purpose, ok=ok,
@@ -122,7 +129,7 @@ class LLMClient:
           ② 否则取 message.reasoning_content（推理里往往已含最终 JSON）；
           ③ 两者皆空 → 明确报错（不返回空串让上层误判成"模型没话说"）。
         """
-        body = self._post(messages, max_tokens=max_tokens)
+        body = self._post(messages, max_tokens=max_tokens, doc_id=doc_id)
         try:
             msg = body["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as exc:
