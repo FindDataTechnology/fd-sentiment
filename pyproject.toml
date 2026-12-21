@@ -10,6 +10,8 @@ dependencies = [
     "pyjwt[crypto]>=2.8",
     "fd-line-auth>=0.1.2",
     "httpx>=0.27",
+    # 共享 PostgreSQL 后端（FD_SENTIMENT_PG_URI 配置时启用；未配置回退 SQLite）
+    "psycopg[binary]>=3.2",
 ]
 
 # 传输层单列：核心打分/存储/评测只依赖标准库 + httpx（调 LLM 网关），

@@ -5,8 +5,8 @@
 已经成功的几十条重做一遍（重复计费、结果不可比）。sentiment v3 评测实测过
 这个代价：一次网关 503 让 38 条样本作废，只能整轮重来。
 
-**状态落 SQLite 而不是内存**：进程重启后内存里的任务表就没了，调用方拿到的
-是"未知任务"——那与"从未提交"无法区分。spec 明确要求重启后返回真实状态
+**状态落库而不是内存**：进程重启后内存里的任务表就没了，调用方拿到的是
+"未知任务"——那与"从未提交"无法区分。spec 明确要求重启后返回真实状态
 （含"已中断"），所以状态必须与结果一起持久化。
 
 **状态机的三个终态**：`completed` / `failed` / `interrupted`。
@@ -16,6 +16,9 @@
 **逐条结果与重试的关系**：每个条目独立记 `status` 与 `error`，重试只挑
 `status == "failed"` 的条目——成功条目不会因重试被重新处理（spec 的
 "已成功条目 SHALL NOT 被重复处理或重复计费"）。
+
+后端：``FD_SENTIMENT_PG_URI`` 已配置时走共享 PostgreSQL；未配置时回退 SQLite
+（与分数库同一文件）。
 """
 from __future__ import annotations
 
@@ -24,7 +27,10 @@ import json
 import sqlite3
 import threading
 import uuid
+from pathlib import Path
 from typing import Any, Iterable, Optional
+
+from . import db_core
 
 #: 任务状态。前三个是进行中，后三个是终态。
 QUEUED = "queued"
@@ -62,25 +68,51 @@ CREATE TABLE IF NOT EXISTS task_items (
 );
 """
 
+SCHEMA_PG = """
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id       TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    total         INTEGER NOT NULL DEFAULT 0,
+    processed     INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    finished_at   TEXT,
+    meta_json     TEXT,
+    error         TEXT
+);
+
+CREATE TABLE IF NOT EXISTS task_items (
+    task_id       TEXT NOT NULL,
+    item_key      TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    error         TEXT,
+    result_json   TEXT,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (task_id, item_key)
+);
+"""
+
 
 def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
 
 
 class TaskStore:
-    """任务状态与逐条结果的持久化存储（SQLite，与分数库同一文件）。"""
+    """任务状态与逐条结果的持久化存储（PG 优先，SQLite 回退；与分数库同一文件）。"""
 
     def __init__(self, db_path: str | "Any"):
         self.db_path = str(db_path)
         self._lock = threading.Lock()
-        with self._conn() as c:
-            c.executescript(SCHEMA)
+        if db_core.use_pg():
+            with db_core.session(self.db_path) as c:
+                c.executescript(SCHEMA_PG)
+            return
 
-    def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.db_path, timeout=30, isolation_level=None) as c:
+            c.row_factory = sqlite3.Row
+            c.executescript(SCHEMA)
 
     # ── 生命周期 ────────────────────────────────────────────────
 
@@ -93,7 +125,7 @@ class TaskStore:
         task_id = f"task-{uuid.uuid4().hex[:12]}"
         keys = list(item_keys)
         now = _now()
-        with self._lock, self._conn() as c:
+        with self._lock, db_core.session(self.db_path) as c:
             c.execute(
                 "INSERT INTO tasks (task_id, kind, status, total, processed,"
                 " created_at, updated_at, meta_json) VALUES (?,?,?,?,?,?,?,?)",
@@ -108,7 +140,7 @@ class TaskStore:
         return task_id
 
     def mark_running(self, task_id: str) -> None:
-        with self._lock, self._conn() as c:
+        with self._lock, db_core.session(self.db_path) as c:
             c.execute("UPDATE tasks SET status=?, updated_at=? WHERE task_id=?",
                       (RUNNING, _now(), task_id))
 
@@ -121,7 +153,7 @@ class TaskStore:
         不是自增），并发下不会出现倒退。
         """
         now = _now()
-        with self._lock, self._conn() as c:
+        with self._lock, db_core.session(self.db_path) as c:
             c.execute(
                 "INSERT INTO task_items (task_id, item_key, status, error,"
                 " result_json, updated_at) VALUES (?,?,?,?,?,?)"
@@ -144,7 +176,7 @@ class TaskStore:
         if status not in TERMINAL:
             raise ValueError(f"finish 只接受终态，收到 {status!r}")
         now = _now()
-        with self._lock, self._conn() as c:
+        with self._lock, db_core.session(self.db_path) as c:
             c.execute(
                 "UPDATE tasks SET status=?, updated_at=?, finished_at=?, error=?"
                 " WHERE task_id=?",
@@ -159,7 +191,7 @@ class TaskStore:
         而不是让调用方看到一个永远不会推进的 running。
         """
         now = _now()
-        with self._lock, self._conn() as c:
+        with self._lock, db_core.session(self.db_path) as c:
             cur = c.execute(
                 "UPDATE tasks SET status=?, updated_at=?, error=?"
                 " WHERE status IN (?,?)",
@@ -173,7 +205,7 @@ class TaskStore:
     # ── 查询 ────────────────────────────────────────────────────
 
     def status(self, task_id: str) -> Optional[dict]:
-        with self._conn() as c:
+        with db_core.session(self.db_path) as c:
             row = c.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if row is None:
                 return None
@@ -209,7 +241,7 @@ class TaskStore:
             sql += " AND status=?"
             params.append(status)
         sql += " ORDER BY item_key"
-        with self._conn() as c:
+        with db_core.session(self.db_path) as c:
             rows = c.execute(sql, tuple(params)).fetchall()
         return [{
             "item_key": r["item_key"],
@@ -224,7 +256,7 @@ class TaskStore:
         pending 也要算进来——一个被中断的任务里，未处理的条目不是"成功"，
         重试时必须补上，否则"只重跑失败项"会漏掉一半工作。
         """
-        with self._conn() as c:
+        with db_core.session(self.db_path) as c:
             rows = c.execute(
                 "SELECT item_key FROM task_items WHERE task_id=?"
                 " AND status IN ('failed','pending') ORDER BY item_key",

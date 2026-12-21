@@ -29,6 +29,13 @@ from typing import Any, Callable
 from .errors import INVALID_INPUT, NOT_FOUND, UPSTREAM_UNAVAILABLE, error_result
 from .surface import TOOLS
 
+try:  # pragma: no cover - 驱动按运行环境存在与否
+    import psycopg
+
+    _PG_OPS: tuple[type[BaseException], ...] = (psycopg.OperationalError,)
+except ImportError:  # pragma: no cover
+    _PG_OPS = ()
+
 #: 工具名 → 行为属性。surface 是唯一真值；非工具函数（测试助手等）不在表内，
 #: 视为只读、不设写闸。
 _SPECS = {t.name: t for t in TOOLS}
@@ -46,7 +53,7 @@ def _classify(exc: BaseException) -> tuple[str, str, dict[str, Any]] | None:
         return INVALID_INPUT, str(exc), {"reason": "refused_or_unevidenced"}
     if isinstance(exc, ValueError):
         return INVALID_INPUT, str(exc), {}
-    if isinstance(exc, (sqlite3.OperationalError, OSError)):
+    if isinstance(exc, (sqlite3.OperationalError, OSError) + _PG_OPS):
         return UPSTREAM_UNAVAILABLE, f"本地存储不可用：{type(exc).__name__}: {exc}", {
             "upstream": "local_sqlite_store",
         }
